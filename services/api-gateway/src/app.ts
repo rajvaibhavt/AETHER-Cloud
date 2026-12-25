@@ -4,6 +4,8 @@ import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import { pool } from "./config/database.js";
+import { jobRoutes } from "./modules/jobs/job.routes.js";
+
 export async function buildApp() {
   const app = Fastify({
     logger: true,
@@ -21,6 +23,9 @@ export async function buildApp() {
     timeWindow: "1 minute",
   });
 
+  // Register job management routes
+  await app.register(jobRoutes);
+
   app.get("/health", async () => {
     return {
       status: "ok",
@@ -28,21 +33,22 @@ export async function buildApp() {
       timestamp: new Date().toISOString(),
     };
   });
-  app.get("/ready", async (_request, reply) => {
-  try {
-    await pool.query("SELECT 1");
 
-    return {
-      status: "ready",
-      database: "connected",
-    };
-  } catch {
-    return reply.status(503).send({
-      status: "not_ready",
-      database: "disconnected",
-    });
-  }
-});
+  app.get("/ready", async (_request, reply) => {
+    try {
+      await pool.query("SELECT 1");
+
+      return {
+        status: "ready",
+        database: "connected",
+      };
+    } catch {
+      return reply.status(503).send({
+        status: "not_ready",
+        database: "disconnected",
+      });
+    }
+  });
 
   return app;
 }
