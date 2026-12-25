@@ -63,3 +63,17 @@ export const jobIdSchema = z.object({
 });
 
 export type GetJobsQuery = z.infer<typeof getJobsQuerySchema>;
+
+export const transitionJobSchema = z.object({
+  next_status: z.enum([
+    "QUEUED",
+    "SCHEDULED",
+    "RUNNING",
+    "COMPLETED",
+    "FAILED",
+    "RETRY_WAIT",
+    "DEAD_LETTER",
+    "CANCEL_REQUESTED",
+    "CANCELLED",
+  ]),
+});
