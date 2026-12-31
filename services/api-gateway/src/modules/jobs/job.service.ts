@@ -1,12 +1,15 @@
 
 import { pool } from "../../config/database.js";
+import { jobQueue } from "../queue/job.queue.js";
+
 import type {
   CreateJobInput,
   GetJobsQuery,
 } from "./job.schema.js";
 
-// Create a new job
+// Create a new job in PostgreSQL and add it to BullMQ.
 export async function createJob(input: CreateJobInput) {
+  // Step 1: Save the job in PostgreSQL.
   const result = await pool.query(
     `
       INSERT INTO jobs (
@@ -39,10 +42,39 @@ export async function createJob(input: CreateJobInput) {
     ]
   );
 
-  return result.rows[0];
+  const job = result.rows[0];
+
+  if (!job) {
+    throw new Error("Failed to create job in database");
+  }
+
+  // Step 2: Add the job to BullMQ.
+  // Use the PostgreSQL max_attempts value for this job.
+  await jobQueue.add(
+    "execute-job",
+    {
+      jobId: job.id,
+    },
+    {
+      jobId: job.id,
+
+      attempts: job.max_attempts,
+
+      backoff: {
+        type: "exponential",
+        delay: 2000,
+      },
+
+      removeOnComplete: 1000,
+      removeOnFail: false,
+    }
+  );
+
+  // Step 3: Return the created job.
+  return job;
 }
 
-// Retrieve jobs with pagination and optional filters
+// Retrieve jobs with pagination and optional filters.
 export async function getJobs(query: GetJobsQuery) {
   const { page, limit, status, job_type } = query;
 
@@ -105,7 +137,7 @@ export async function getJobs(query: GetJobsQuery) {
   };
 }
 
-// Retrieve one job by its UUID
+// Retrieve one job by its UUID.
 export async function getJobById(id: string) {
   const result = await pool.query(
     `
