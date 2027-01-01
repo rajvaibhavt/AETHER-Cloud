@@ -5,7 +5,8 @@ import { jobQueue } from "./recovery.queue.js";
 
 const DISPATCH_INTERVAL_MS = 5_000;
 const BATCH_SIZE = 20;
-const CLAIM_DURATION_SECONDS = 30;
+const CLAIM_DURATION_SECONDS = 60;
+const CLAIM_RENEWAL_INTERVAL_MS = 15_000;
 
 interface OutboxEvent {
   id: string;
@@ -67,14 +68,62 @@ async function claimPendingEvents(
   }
 }
 
+async function renewClaims(claimToken: string): Promise<void> {
+  const result = await pool.query(
+    `
+      UPDATE outbox_events
+      SET claim_expires_at =
+        NOW() + ($1 * INTERVAL '1 second')
+      WHERE claim_token = $2
+        AND published_at IS NULL
+        AND claim_expires_at > NOW()
+    `,
+    [CLAIM_DURATION_SECONDS, claimToken]
+  );
+
+  if (result.rowCount === 0) {
+    console.warn(
+      `Outbox claim renewal found no active events for token: ${claimToken}`
+    );
+  }
+}
+
 async function dispatchPendingEvents(): Promise<void> {
   if (dispatchRunning) return;
 
   dispatchRunning = true;
+
   const claimToken = randomUUID();
+
+  let renewalRunning = false;
+
+  let renewalTimer: NodeJS.Timeout | undefined;
 
   try {
     const events = await claimPendingEvents(claimToken);
+
+    if (events.length === 0) return;
+
+    console.log(
+      `Outbox dispatcher claimed ${events.length} event(s)`
+    );
+
+    renewalTimer = setInterval(() => {
+      if (renewalRunning) return;
+
+      renewalRunning = true;
+
+      void renewClaims(claimToken)
+        .catch((error) => {
+          console.error(
+            "Outbox claim renewal failed:",
+            error
+          );
+        })
+        .finally(() => {
+          renewalRunning = false;
+        });
+    }, CLAIM_RENEWAL_INTERVAL_MS);
 
     for (const event of events) {
       try {
@@ -118,6 +167,8 @@ async function dispatchPendingEvents(): Promise<void> {
             WHERE id = $1
               AND published_at IS NULL
               AND claim_token = $2
+              AND claim_expires_at > NOW()
+            RETURNING id
           `,
           [event.id, claimToken]
         );
@@ -137,16 +188,18 @@ async function dispatchPendingEvents(): Promise<void> {
           error instanceof Error ? error.message : String(error);
 
         try {
+          // Keep the claim until expiry.
+          // A Redis timeout may happen even when Redis accepted
+          // the job, so releasing the claim immediately is unsafe.
           await pool.query(
             `
               UPDATE outbox_events
               SET attempts = attempts + 1,
-                  last_error = $1,
-                  claim_token = NULL,
-                  claim_expires_at = NULL
+                  last_error = $1
               WHERE id = $2
                 AND published_at IS NULL
                 AND claim_token = $3
+                AND claim_expires_at > NOW()
             `,
             [errorMessage, event.id, claimToken]
           );
@@ -166,6 +219,10 @@ async function dispatchPendingEvents(): Promise<void> {
   } catch (error) {
     console.error("Outbox dispatcher error:", error);
   } finally {
+    if (renewalTimer) {
+      clearInterval(renewalTimer);
+    }
+
     dispatchRunning = false;
   }
 }
