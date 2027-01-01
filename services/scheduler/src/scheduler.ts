@@ -8,9 +8,18 @@ dotenv.config({
 
 const POLL_INTERVAL_MS = 2_000;
 const BATCH_SIZE = 10;
+const DISPATCH_LEASE_SECONDS = 60;
 
 async function startScheduler() {
+  // Load database-dependent modules after environment configuration.
   const { pool } = await import("./config/database.js");
+
+  const {
+    claimJobDispatch,
+    markDispatchPublished,
+    releaseDispatchClaim,
+  } = await import("./repositories/job.repository.js");
+
   const { WeightedScheduler } = await import("./algorithms/weighted.js");
   const { createWorkerQueue } = await import("./queues/job.queue.js");
   const { redisConnection } = await import("./config/redis.js");
@@ -18,9 +27,6 @@ async function startScheduler() {
   type WorkerQueue = ReturnType<typeof createWorkerQueue>;
 
   const workerQueues = new Map<string, WorkerQueue>();
-
-  // Tracks jobs already published by this scheduler process.
-  const dispatchedJobs = new Map<string, string>();
 
   let shuttingDown = false;
 
@@ -38,30 +44,6 @@ async function startScheduler() {
   process.on("SIGTERM", shutdown);
 
   async function runSchedulingCycle() {
-    // Remove jobs that are no longer queued.
-    if (dispatchedJobs.size > 0) {
-      const dispatchedIds = Array.from(dispatchedJobs.keys());
-
-      const statusResult = await pool.query(
-        `
-          SELECT id, status
-          FROM jobs
-          WHERE id = ANY($1::uuid[])
-        `,
-        [dispatchedIds]
-      );
-
-      const currentStatuses = new Map(
-        statusResult.rows.map((row) => [row.id, row.status])
-      );
-
-      for (const jobId of dispatchedIds) {
-        if (currentStatuses.get(jobId) !== "QUEUED") {
-          dispatchedJobs.delete(jobId);
-        }
-      }
-    }
-
     // Fetch online workers and active resource reservations.
     const workerResult = await pool.query(`
       SELECT
@@ -88,26 +70,32 @@ async function startScheduler() {
       ORDER BY w.name
     `);
 
-    // Exclude jobs already published by this process.
-    const dispatchedIds = Array.from(dispatchedJobs.keys());
+    // Select queued jobs without a dispatch record
+    // or with an expired CLAIMED dispatch lease.
+    const jobResult = await pool.query(`
+      SELECT
+        j.id,
+        j.priority,
+        j.required_cpu_cores,
+        j.required_memory_mb,
+        j.created_at,
+        d.worker_id AS dispatch_worker_id
+      FROM jobs j
+      LEFT JOIN job_dispatches d
+        ON d.job_id = j.id
+      WHERE j.status = 'QUEUED'
+        AND (
+          d.job_id IS NULL
+          OR (
+            d.status = 'CLAIMED'
+            AND d.lease_expires_at <= NOW()
+          )
+        )
+      ORDER BY j.priority DESC, j.created_at ASC
+      LIMIT ${BATCH_SIZE}
+    `);
 
-    const jobResult = await pool.query(
-      `
-        SELECT
-          id,
-          priority,
-          required_cpu_cores,
-          required_memory_mb,
-          created_at
-        FROM jobs
-        WHERE status = 'QUEUED'
-          AND NOT (id = ANY($1::uuid[]))
-        ORDER BY priority DESC, created_at ASC
-        LIMIT $2
-      `,
-      [dispatchedIds, BATCH_SIZE]
-    );
-
+    // Calculate worker resource availability.
     const workers = workerResult.rows.map((worker) => {
       const totalCpuCores = Number(worker.cpu_capacity);
       const totalMemoryMb = Number(worker.memory_capacity);
@@ -134,6 +122,7 @@ async function startScheduler() {
       };
     });
 
+    // Convert database jobs into scheduler jobs.
     const jobs = jobResult.rows.map((job) => ({
       id: job.id,
       priority: Number(job.priority),
@@ -142,11 +131,12 @@ async function startScheduler() {
         requiredMemoryMb: Number(job.required_memory_mb),
       },
       createdAt: new Date(job.created_at),
+      dispatchWorkerId: job.dispatch_worker_id as string | null,
     }));
 
     console.log("\n--- Scheduling Cycle ---");
     console.log("Online workers:", workers.length);
-    console.log("Queued jobs available:", jobs.length);
+    console.log("Eligible queued jobs:", jobs.length);
 
     if (workers.length === 0 || jobs.length === 0) {
       return;
@@ -155,10 +145,28 @@ async function startScheduler() {
     const scheduler = new WeightedScheduler();
 
     for (const job of jobs) {
-      const selectedWorker = scheduler.selectWorker(workers, job);
+      // Preserve the original worker assignment for an expired claim.
+      const selectedWorker = job.dispatchWorkerId
+        ? workers.find(
+            (worker) => worker.id === job.dispatchWorkerId
+          ) ?? null
+        : scheduler.selectWorker(workers, job);
 
       if (!selectedWorker) {
         console.log(`No eligible worker for job: ${job.id}`);
+        continue;
+      }
+
+      // Check resource availability before claiming.
+      if (
+        selectedWorker.availableCpuCores <
+          job.resources.requiredCpuCores ||
+        selectedWorker.availableMemoryMb <
+          job.resources.requiredMemoryMb
+      ) {
+        console.log(
+          `Insufficient resources on worker ${selectedWorker.name} for job ${job.id}`
+        );
         continue;
       }
 
@@ -168,14 +176,44 @@ async function startScheduler() {
       console.log("CPU required:", job.resources.requiredCpuCores);
       console.log("Memory required:", job.resources.requiredMemoryMb);
 
-      let workerQueue = workerQueues.get(selectedWorker.id);
+      // Acquire persistent dispatch ownership atomically.
+      const dispatch = await claimJobDispatch(
+        job.id,
+        selectedWorker.id,
+        DISPATCH_LEASE_SECONDS
+      );
+
+      if (!dispatch) {
+        console.log(
+          `Dispatch ownership unavailable for job: ${job.id}`
+        );
+        continue;
+      }
+
+      // Use the worker assignment returned by PostgreSQL.
+      const dispatchWorker = workers.find(
+        (worker) => worker.id === dispatch.worker_id
+      );
+
+      if (!dispatchWorker) {
+        console.log(
+          `Assigned worker is not online for job: ${job.id}`
+        );
+
+        // Leave the claim to expire. It may already have been published
+        // by a previous scheduler instance.
+        continue;
+      }
+
+      let workerQueue = workerQueues.get(dispatch.worker_id);
 
       if (!workerQueue) {
-        workerQueue = createWorkerQueue(selectedWorker.id);
-        workerQueues.set(selectedWorker.id, workerQueue);
+        workerQueue = createWorkerQueue(dispatch.worker_id);
+        workerQueues.set(dispatch.worker_id, workerQueue);
       }
 
       try {
+        // Deterministic job ID helps deduplicate same-queue retries.
         await workerQueue.add(
           "execute-job",
           { jobId: job.id },
@@ -184,30 +222,49 @@ async function startScheduler() {
           }
         );
 
-        dispatchedJobs.set(job.id, selectedWorker.id);
+        // Confirm publication using the current ownership token.
+        const published = await markDispatchPublished(
+          job.id,
+          dispatch.dispatch_token
+        );
 
-        // Reserve resources locally for the remaining jobs in this cycle.
-        selectedWorker.availableCpuCores -=
+        if (!published) {
+          console.error(
+            `BullMQ accepted job ${job.id}, but dispatch ownership could not be confirmed.`
+          );
+          continue;
+        }
+
+        // Account for this dispatch in the current scheduling batch.
+        dispatchWorker.availableCpuCores -=
           job.resources.requiredCpuCores;
 
-        selectedWorker.availableMemoryMb -=
+        dispatchWorker.availableMemoryMb -=
           job.resources.requiredMemoryMb;
 
         console.log("Dispatch status: PUBLISHED");
-        console.log(`Queue: aether-worker-${selectedWorker.id}`);
+        console.log(`Queue: aether-worker-${dispatch.worker_id}`);
+
         console.log(
           "Remaining CPU:",
-          selectedWorker.availableCpuCores
+          dispatchWorker.availableCpuCores
         );
+
         console.log(
           "Remaining Memory:",
-          selectedWorker.availableMemoryMb,
+          dispatchWorker.availableMemoryMb,
           "MB"
         );
       } catch (error) {
         console.error(
           `Failed to dispatch job ${job.id}:`,
           error
+        );
+
+        // Release only this scheduler's claim.
+        await releaseDispatchClaim(
+          job.id,
+          dispatch.dispatch_token
         );
       }
     }
@@ -216,6 +273,9 @@ async function startScheduler() {
   try {
     console.log("\nAETHER DISTRIBUTED SCHEDULER STARTED");
     console.log(`Polling interval: ${POLL_INTERVAL_MS} ms`);
+    console.log(
+      `Dispatch lease: ${DISPATCH_LEASE_SECONDS} seconds`
+    );
 
     while (!shuttingDown) {
       try {
