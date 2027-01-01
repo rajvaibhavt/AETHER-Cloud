@@ -38,6 +38,37 @@ async function recoverExpiredJobs(): Promise<void> {
     );
 
     for (const job of expiredJobs.rows) {
+      // Step 1: Release resources from the expired attempt.
+      const releasedReservations = await client.query(
+        `
+          UPDATE worker_resource_reservations
+          SET status = 'RELEASED',
+              released_at = NOW()
+          WHERE status = 'ACTIVE'
+            AND job_attempt_id IN (
+              SELECT id
+              FROM job_attempts
+              WHERE job_id = $1::uuid
+                AND status = 'RUNNING'
+            )
+        `,
+        [job.id]
+      );
+
+      // Step 2: Mark the expired attempt as failed.
+      await client.query(
+        `
+          UPDATE job_attempts
+          SET status = 'FAILED',
+              completed_at = NOW(),
+              error_message = 'Worker lease expired'
+          WHERE job_id = $1::uuid
+            AND status = 'RUNNING'
+        `,
+        [job.id]
+      );
+
+      // Step 3: Count previous attempts.
       const attemptsResult = await client.query<{
         attempt_count: number;
       }>(
@@ -52,18 +83,7 @@ async function recoverExpiredJobs(): Promise<void> {
       const attemptCount =
         attemptsResult.rows[0]?.attempt_count ?? 0;
 
-      await client.query(
-        `
-          UPDATE job_attempts
-          SET status = 'FAILED',
-              completed_at = NOW(),
-              error_message = 'Worker lease expired'
-          WHERE job_id = $1::uuid
-            AND status = 'RUNNING'
-        `,
-        [job.id]
-      );
-
+      // Step 4: Check retry limit.
       if (attemptCount >= job.max_attempts) {
         await client.query(
           `
@@ -79,10 +99,14 @@ async function recoverExpiredJobs(): Promise<void> {
           [job.id]
         );
 
-        console.log(`Recovery: job exhausted attempts: ${job.id}`);
+        console.log(
+          `Recovery: job exhausted attempts: ${job.id}`
+        );
+
         continue;
       }
 
+      // Step 5: Move job back to retry queue.
       await client.query(
         `
           UPDATE jobs
@@ -96,6 +120,7 @@ async function recoverExpiredJobs(): Promise<void> {
         [job.id]
       );
 
+      // Step 6: Create an outbox event.
       await client.query(
         `
           INSERT INTO outbox_events (
@@ -112,7 +137,13 @@ async function recoverExpiredJobs(): Promise<void> {
         [job.id]
       );
 
-      console.log(`Recovery: job scheduled: ${job.id}`);
+      console.log(
+        `Recovery: job scheduled: ${job.id}`
+      );
+
+      console.log(
+        `Recovery: released ${releasedReservations.rowCount ?? 0} reservation(s)`
+      );
     }
 
     await client.query("COMMIT");
@@ -121,7 +152,10 @@ async function recoverExpiredJobs(): Promise<void> {
       try {
         await client.query("ROLLBACK");
       } catch (rollbackError) {
-        console.error("Recovery rollback failed:", rollbackError);
+        console.error(
+          "Recovery rollback failed:",
+          rollbackError
+        );
       }
     }
 

@@ -1,15 +1,16 @@
 
 import { pool } from "../../config/database.js";
-import { jobQueue } from "../queue/job.queue.js";
 
 import type {
   CreateJobInput,
   GetJobsQuery,
 } from "./job.schema.js";
 
-// Create a new job in PostgreSQL and add it to BullMQ.
+/**
+ * Create a new job in PostgreSQL.
+ * The Distributed Scheduler is responsible for dispatching it.
+ */
 export async function createJob(input: CreateJobInput) {
-  // Step 1: Save the job in PostgreSQL.
   const result = await pool.query(
     `
       INSERT INTO jobs (
@@ -18,9 +19,11 @@ export async function createJob(input: CreateJobInput) {
         priority,
         payload,
         max_attempts,
-        idempotency_key
+        idempotency_key,
+        required_cpu_cores,
+        required_memory_mb
       )
-      VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+      VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)
       RETURNING
         id,
         user_id,
@@ -30,6 +33,8 @@ export async function createJob(input: CreateJobInput) {
         payload,
         max_attempts,
         idempotency_key,
+        required_cpu_cores,
+        required_memory_mb,
         created_at
     `,
     [
@@ -39,6 +44,8 @@ export async function createJob(input: CreateJobInput) {
       JSON.stringify(input.payload),
       input.max_attempts,
       input.idempotency_key ?? null,
+      input.resources.required_cpu_cores,
+      input.resources.required_memory_mb,
     ]
   );
 
@@ -48,33 +55,14 @@ export async function createJob(input: CreateJobInput) {
     throw new Error("Failed to create job in database");
   }
 
-  // Step 2: Add the job to BullMQ.
-  // Use the PostgreSQL max_attempts value for this job.
-  await jobQueue.add(
-    "execute-job",
-    {
-      jobId: job.id,
-    },
-    {
-      jobId: job.id,
+  console.log(`Job created in PostgreSQL: ${job.id}`);
 
-      attempts: job.max_attempts,
-
-      backoff: {
-        type: "exponential",
-        delay: 2000,
-      },
-
-      removeOnComplete: 1000,
-      removeOnFail: false,
-    }
-  );
-
-  // Step 3: Return the created job.
   return job;
 }
 
-// Retrieve jobs with pagination and optional filters.
+/**
+ * Retrieve jobs with pagination and optional filters.
+ */
 export async function getJobs(query: GetJobsQuery) {
   const { page, limit, status, job_type } = query;
 
@@ -114,6 +102,8 @@ export async function getJobs(query: GetJobsQuery) {
         priority,
         payload,
         max_attempts,
+        required_cpu_cores,
+        required_memory_mb,
         created_at,
         updated_at,
         completed_at
@@ -137,7 +127,9 @@ export async function getJobs(query: GetJobsQuery) {
   };
 }
 
-// Retrieve one job by its UUID.
+/**
+ * Retrieve one job by its UUID.
+ */
 export async function getJobById(id: string) {
   const result = await pool.query(
     `
@@ -151,6 +143,8 @@ export async function getJobById(id: string) {
         result,
         max_attempts,
         idempotency_key,
+        required_cpu_cores,
+        required_memory_mb,
         created_at,
         updated_at,
         completed_at
