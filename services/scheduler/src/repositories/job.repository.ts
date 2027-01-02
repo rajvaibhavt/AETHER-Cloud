@@ -12,7 +12,7 @@ export interface ClaimedDispatch {
  * Atomically acquire dispatch ownership for a queued job.
  *
  * A new dispatch record is created for a new job.
- * An expired CLAIMED record can be reclaimed by another worker.
+ * An expired CLAIMED record can be reclaimed.
  * PUBLISHED records cannot be reclaimed.
  *
  * Every successful claim receives a new dispatch token.
@@ -27,7 +27,6 @@ export async function claimJobDispatch(
   try {
     await client.query("BEGIN");
 
-    // Ensure the job still exists and is eligible for dispatch.
     const jobResult = await client.query(
       `
         SELECT id
@@ -44,7 +43,6 @@ export async function claimJobDispatch(
       return null;
     }
 
-    // Create a new claim or reclaim an expired CLAIMED record.
     const result = await client.query<ClaimedDispatch>(
       `
         INSERT INTO job_dispatches (
@@ -88,6 +86,38 @@ export async function claimJobDispatch(
   } finally {
     client.release();
   }
+}
+
+/**
+ * Renew an active dispatch lease.
+ *
+ * Only the scheduler holding the current dispatch token
+ * can renew the lease.
+ *
+ * An expired lease cannot be renewed.
+ */
+export async function renewDispatchClaim(
+  jobId: string,
+  dispatchToken: string,
+  leaseSeconds = 60
+): Promise<boolean> {
+  const result = await pool.query(
+    `
+      UPDATE job_dispatches
+      SET
+        lease_expires_at =
+          NOW() + ($3 * INTERVAL '1 second'),
+        updated_at = NOW()
+      WHERE job_id = $1
+        AND dispatch_token = $2
+        AND status = 'CLAIMED'
+        AND lease_expires_at > NOW()
+      RETURNING job_id
+    `,
+    [jobId, dispatchToken, leaseSeconds]
+  );
+
+  return result.rowCount === 1;
 }
 
 /**

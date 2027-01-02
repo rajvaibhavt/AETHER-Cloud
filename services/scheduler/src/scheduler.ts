@@ -9,6 +9,7 @@ dotenv.config({
 const POLL_INTERVAL_MS = 2_000;
 const BATCH_SIZE = 10;
 const DISPATCH_LEASE_SECONDS = 60;
+const DISPATCH_RENEWAL_INTERVAL_MS = 15_000;
 
 async function startScheduler() {
   // Load database-dependent modules after environment configuration.
@@ -16,6 +17,7 @@ async function startScheduler() {
 
   const {
     claimJobDispatch,
+    renewDispatchClaim,
     markDispatchPublished,
   } = await import("./repositories/job.repository.js");
 
@@ -142,8 +144,6 @@ async function startScheduler() {
     const scheduler = new WeightedScheduler();
 
     for (const job of jobs) {
-      // Always select from currently available healthy workers.
-      // An expired claim may now be assigned to a different worker.
       const selectedWorker = scheduler.selectWorker(workers, job);
 
       if (!selectedWorker) {
@@ -151,7 +151,6 @@ async function startScheduler() {
         continue;
       }
 
-      // Check resource availability before claiming.
       if (
         selectedWorker.availableCpuCores <
           job.resources.requiredCpuCores ||
@@ -194,10 +193,48 @@ async function startScheduler() {
           `Assigned worker is no longer available for job: ${job.id}`
         );
 
-        // Do not publish to a worker that is no longer in our
-        // healthy-worker snapshot. Let the claim expire.
+        // Let the claim expire. Do not publish to an unavailable worker.
         continue;
       }
+
+      let leaseLost = false;
+      let renewalInFlight: Promise<void> | null = null;
+
+      // Keep the dispatch lease alive during publication.
+      const renewalTimer = setInterval(() => {
+        if (renewalInFlight || leaseLost) {
+          return;
+        }
+
+        renewalInFlight = (async () => {
+          try {
+            const renewed = await renewDispatchClaim(
+              job.id,
+              dispatch.dispatch_token,
+              DISPATCH_LEASE_SECONDS
+            );
+
+            if (!renewed) {
+              leaseLost = true;
+
+              console.error(
+                `Dispatch lease lost for job ${job.id}`
+              );
+            } else {
+              console.log(
+                `Dispatch lease renewed for job ${job.id}`
+              );
+            }
+          } catch (error) {
+            console.error(
+              `Dispatch lease renewal failed for job ${job.id}:`,
+              error
+            );
+          } finally {
+            renewalInFlight = null;
+          }
+        })();
+      }, DISPATCH_RENEWAL_INTERVAL_MS);
 
       try {
         let workerQueue = workerQueues.get(dispatch.worker_id);
@@ -215,6 +252,13 @@ async function startScheduler() {
             jobId: `aether-${job.id}`,
           }
         );
+
+        if (leaseLost) {
+          console.error(
+            `BullMQ accepted job ${job.id}, but dispatch ownership was lost.`
+          );
+          continue;
+        }
 
         // Confirm publication using the current ownership token.
         const published = await markDispatchPublished(
@@ -255,13 +299,16 @@ async function startScheduler() {
           error
         );
 
-        // IMPORTANT:
-        // Do not delete the claim here.
-        // Redis may have accepted the job even if the client
-        // received an error or lost its response.
-        //
-        // Leave the claim to expire. A future scheduler cycle
-        // can safely attempt recovery using a new ownership token.
+        // Do not delete an ambiguous claim.
+        // Redis may have accepted the job even if the response was lost.
+        // Let the claim expire for future recovery.
+      } finally {
+        clearInterval(renewalTimer);
+
+        // Wait for an ongoing renewal before leaving this dispatch.
+        if (renewalInFlight) {
+          await renewalInFlight;
+        }
       }
     }
   }
@@ -269,8 +316,9 @@ async function startScheduler() {
   try {
     console.log("\nAETHER DISTRIBUTED SCHEDULER STARTED");
     console.log(`Polling interval: ${POLL_INTERVAL_MS} ms`);
+    console.log(`Dispatch lease: ${DISPATCH_LEASE_SECONDS} seconds`);
     console.log(
-      `Dispatch lease: ${DISPATCH_LEASE_SECONDS} seconds`
+      `Dispatch renewal interval: ${DISPATCH_RENEWAL_INTERVAL_MS} ms`
     );
 
     while (!shuttingDown) {
