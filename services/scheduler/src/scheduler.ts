@@ -17,7 +17,6 @@ async function startScheduler() {
   const {
     claimJobDispatch,
     markDispatchPublished,
-    releaseDispatchClaim,
   } = await import("./repositories/job.repository.js");
 
   const { WeightedScheduler } = await import("./algorithms/weighted.js");
@@ -78,8 +77,7 @@ async function startScheduler() {
         j.priority,
         j.required_cpu_cores,
         j.required_memory_mb,
-        j.created_at,
-        d.worker_id AS dispatch_worker_id
+        j.created_at
       FROM jobs j
       LEFT JOIN job_dispatches d
         ON d.job_id = j.id
@@ -131,7 +129,6 @@ async function startScheduler() {
         requiredMemoryMb: Number(job.required_memory_mb),
       },
       createdAt: new Date(job.created_at),
-      dispatchWorkerId: job.dispatch_worker_id as string | null,
     }));
 
     console.log("\n--- Scheduling Cycle ---");
@@ -145,12 +142,9 @@ async function startScheduler() {
     const scheduler = new WeightedScheduler();
 
     for (const job of jobs) {
-      // Preserve the original worker assignment for an expired claim.
-      const selectedWorker = job.dispatchWorkerId
-        ? workers.find(
-            (worker) => worker.id === job.dispatchWorkerId
-          ) ?? null
-        : scheduler.selectWorker(workers, job);
+      // Always select from currently available healthy workers.
+      // An expired claim may now be assigned to a different worker.
+      const selectedWorker = scheduler.selectWorker(workers, job);
 
       if (!selectedWorker) {
         console.log(`No eligible worker for job: ${job.id}`);
@@ -197,22 +191,22 @@ async function startScheduler() {
 
       if (!dispatchWorker) {
         console.log(
-          `Assigned worker is not online for job: ${job.id}`
+          `Assigned worker is no longer available for job: ${job.id}`
         );
 
-        // Leave the claim to expire. It may already have been published
-        // by a previous scheduler instance.
+        // Do not publish to a worker that is no longer in our
+        // healthy-worker snapshot. Let the claim expire.
         continue;
       }
 
-      let workerQueue = workerQueues.get(dispatch.worker_id);
-
-      if (!workerQueue) {
-        workerQueue = createWorkerQueue(dispatch.worker_id);
-        workerQueues.set(dispatch.worker_id, workerQueue);
-      }
-
       try {
+        let workerQueue = workerQueues.get(dispatch.worker_id);
+
+        if (!workerQueue) {
+          workerQueue = createWorkerQueue(dispatch.worker_id);
+          workerQueues.set(dispatch.worker_id, workerQueue);
+        }
+
         // Deterministic job ID helps deduplicate same-queue retries.
         await workerQueue.add(
           "execute-job",
@@ -257,15 +251,17 @@ async function startScheduler() {
         );
       } catch (error) {
         console.error(
-          `Failed to dispatch job ${job.id}:`,
+          `Dispatch publication outcome is uncertain for job ${job.id}:`,
           error
         );
 
-        // Release only this scheduler's claim.
-        await releaseDispatchClaim(
-          job.id,
-          dispatch.dispatch_token
-        );
+        // IMPORTANT:
+        // Do not delete the claim here.
+        // Redis may have accepted the job even if the client
+        // received an error or lost its response.
+        //
+        // Leave the claim to expire. A future scheduler cycle
+        // can safely attempt recovery using a new ownership token.
       }
     }
   }

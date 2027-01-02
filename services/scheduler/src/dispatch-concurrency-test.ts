@@ -8,11 +8,14 @@ dotenv.config({
 
 async function runConcurrencyTest() {
   const { pool } = await import("./config/database.js");
+
   const { claimJobDispatch } = await import(
     "./repositories/job.repository.js"
   );
-const jobId = "60075934-4901-4e06-9434-cc81c08ad06c";
-const workerId = "4973ca3b-8e96-4be9-b1aa-85e432e61216";
+
+  const jobId = "3fdbe28e-d6fe-4d55-bac3-76455e535d62";
+  const workerId = "91834157-1e81-4599-b306-34ba440b2fcc";
+
   try {
     console.log("\nStarting duplicate dispatch test...\n");
 
@@ -25,6 +28,10 @@ const workerId = "4973ca3b-8e96-4be9-b1aa-85e432e61216";
       throw new Error("Test job does not exist or is not QUEUED.");
     }
 
+    console.log("Test job:", jobId);
+    console.log("Worker:", workerId);
+
+    // Simulate two schedulers claiming the same job simultaneously.
     const results = await Promise.all([
       claimJobDispatch(jobId, workerId, 60),
       claimJobDispatch(jobId, workerId, 60),
@@ -34,8 +41,8 @@ const workerId = "4973ca3b-8e96-4be9-b1aa-85e432e61216";
       (result) => result !== null
     );
 
-    console.log("Scheduler A:", results[0]);
-    console.log("Scheduler B:", results[1]);
+    console.log("\nScheduler A:", results[0]);
+    console.log("\nScheduler B:", results[1]);
     console.log("\nSuccessful claims:", successfulClaims.length);
 
     if (successfulClaims.length === 1) {
@@ -57,4 +64,4 @@ const workerId = "4973ca3b-8e96-4be9-b1aa-85e432e61216";
   }
 }
 
-runConcurrencyTest();
+void runConcurrencyTest();
