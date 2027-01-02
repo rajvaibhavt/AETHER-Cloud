@@ -12,12 +12,10 @@ export interface ClaimedDispatch {
  * Atomically acquire dispatch ownership for a queued job.
  *
  * A new dispatch record is created for a new job.
- * An expired CLAIMED record can be reclaimed.
+ * An expired CLAIMED record can be reclaimed by another worker.
  * PUBLISHED records cannot be reclaimed.
  *
- * When reclaiming an expired record, its original worker_id
- * is preserved to keep BullMQ's deterministic job ID on the
- * same worker-specific queue.
+ * Every successful claim receives a new dispatch token.
  */
 export async function claimJobDispatch(
   jobId: string,
@@ -46,7 +44,7 @@ export async function claimJobDispatch(
       return null;
     }
 
-    // Insert a new dispatch record or reclaim an expired claim.
+    // Create a new claim or reclaim an expired CLAIMED record.
     const result = await client.query<ClaimedDispatch>(
       `
         INSERT INTO job_dispatches (
@@ -63,10 +61,12 @@ export async function claimJobDispatch(
         )
         ON CONFLICT (job_id)
         DO UPDATE SET
+          worker_id = EXCLUDED.worker_id,
           status = 'CLAIMED',
           dispatch_token = gen_random_uuid(),
           lease_expires_at =
             NOW() + ($3 * INTERVAL '1 second'),
+          published_at = NULL,
           updated_at = NOW()
         WHERE job_dispatches.status = 'CLAIMED'
           AND job_dispatches.lease_expires_at <= NOW()
@@ -92,7 +92,9 @@ export async function claimJobDispatch(
 
 /**
  * Mark a dispatch as published after BullMQ accepts the job.
- * Only the owner holding the matching dispatch token can do this.
+ *
+ * Only the scheduler holding the current dispatch token
+ * can mark the dispatch as published.
  */
 export async function markDispatchPublished(
   jobId: string,
@@ -118,8 +120,10 @@ export async function markDispatchPublished(
 }
 
 /**
- * Release a claim if publishing failed.
- * The token prevents deleting another scheduler's claim.
+ * Release a claim only when the current owner has confirmed
+ * that publishing did not succeed.
+ *
+ * Do not call this after an ambiguous Redis/BullMQ error.
  */
 export async function releaseDispatchClaim(
   jobId: string,
